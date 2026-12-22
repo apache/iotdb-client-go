@@ -29,6 +29,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -421,31 +422,53 @@ func (p *subscriptionProvider) isConsumerAlreadyRemovedError(err error) bool {
 		return false
 	}
 	message := statusErr.Message
-	return containsCompleteStatusMessage(
+	return matchesConsumerRemovedStatusMessage(
 		message,
 		fmt.Sprintf(
 			"Failed to unsubscribe because the consumer %s in consumer group %s does not exist",
-			p.consumerID, p.groupID)) ||
-		containsCompleteStatusMessage(
+			p.consumerID,
+			p.groupID),
+		fmt.Sprintf("取消订阅失败，消费者 %s 在消费者组 %s 中不存在", p.consumerID, p.groupID),
+		strconv.Itoa(int(client.SubscriptionUnsubscribeError)),
+		"DROP_SUBSCRIPTION") ||
+		matchesConsumerRemovedStatusMessage(
 			message,
 			fmt.Sprintf(
 				"Failed to drop pipe consumer %s in consumer group %s, the consumer does not exist",
-				p.consumerID, p.groupID)) ||
-		containsCompleteStatusMessage(
-			message,
+				p.consumerID,
+				p.groupID),
 			fmt.Sprintf(
-				"取消订阅失败，消费者 %s 在消费者组 %s 中不存在", p.consumerID, p.groupID)) ||
-		containsCompleteStatusMessage(
-			message,
-			fmt.Sprintf(
-				"删除 pipe 消费者 %s 失败，消费者组为 %s，该消费者不存在", p.consumerID, p.groupID))
+				"删除 pipe 消费者 %s 失败，消费者组为 %s，该消费者不存在", p.consumerID, p.groupID),
+			strconv.Itoa(int(client.DropConsumerError)),
+			"DROP_CONSUMER")
 }
 
-// containsCompleteStatusMessage requires the expected status message to end at
-// a status boundary. This rejects topic names that embed a consumer-removal
-// sentence inside a different failure message.
-func containsCompleteStatusMessage(message, expected string) bool {
-	return strings.Contains(message, expected+")") || strings.HasSuffix(message, expected)
+// matchesConsumerRemovedStatusMessage recognizes a complete consumer-removal
+// error for the current consumer, either returned directly or carried as the
+// final Procedure failure of a nested TSStatus. Anchoring the whole direct
+// message or the nested status at the end of the response prevents an
+// identifier in a different failure, such as a topic name, from synthesizing a
+// benign consumer-removal sentence.
+func matchesConsumerRemovedStatusMessage(
+	message, expectedEnglish, expectedChinese, statusCode, operation string) bool {
+	if message == expectedEnglish || message == expectedChinese {
+		return true
+	}
+	englishPrefix := "Fail to " + operation + " because "
+	chinesePrefix := operation + " 失败，原因："
+	quote := regexp.QuoteMeta
+	plain := regexp.MustCompile(
+		`^(?:(?:ProcedureId [0-9]+: )?` + quote(englishPrefix+expectedEnglish) +
+			`|(?:ProcedureId [0-9]+：)?` + quote(chinesePrefix+expectedChinese) + `)$`)
+	if plain.MatchString(message) {
+		return true
+	}
+	wrapped := regexp.MustCompile(
+		`(?:TSStatus\(code:` + statusCode + `, message:ProcedureId [0-9]+: ` +
+			quote(englishPrefix+expectedEnglish) +
+			`\)|TSStatus\(code:` + statusCode + `, message:ProcedureId [0-9]+：` +
+			quote(chinesePrefix+expectedChinese) + `\))[.。]?$`)
+	return wrapped.MatchString(message)
 }
 
 func partitionSubscriptionContexts(contexts []payload.CommitContext, limit, fixed int) ([][]payload.CommitContext, error) {
