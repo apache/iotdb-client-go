@@ -28,6 +28,7 @@ import (
 
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -396,7 +397,7 @@ func (p *subscriptionProvider) close(ctx context.Context, preserveSubscriptions 
 		return errors.Join(ctx.Err(), p.connection.Abort())
 	}
 	_, requestErr := p.sendLocked(ctx, protocol.EncodeClose())
-	if isConsumerAlreadyRemovedError(requestErr) {
+	if p.isConsumerAlreadyRemovedError(requestErr) {
 		// The consumer is shared by every DataNode connection. A concurrent
 		// provider's close may already have removed it globally, in which case
 		// this server response still means the requested cleanup succeeded.
@@ -409,7 +410,7 @@ func (p *subscriptionProvider) close(ctx context.Context, preserveSubscriptions 
 // the consumer was already removed, which is the expected outcome when
 // multiple DataNode providers close the same consumer concurrently. Transport
 // failures and every other server error remain real failures.
-func isConsumerAlreadyRemovedError(err error) bool {
+func (p *subscriptionProvider) isConsumerAlreadyRemovedError(err error) bool {
 	var statusErr *subscriptionStatusError
 	if !errors.As(err, &statusErr) {
 		return false
@@ -420,10 +421,31 @@ func isConsumerAlreadyRemovedError(err error) bool {
 		return false
 	}
 	message := statusErr.Message
-	return (strings.Contains(message, "Failed to unsubscribe because the consumer ") &&
-		strings.Contains(message, " does not exist")) ||
-		(strings.Contains(message, "Failed to drop pipe consumer ") &&
-			strings.Contains(message, ", the consumer does not exist"))
+	return containsCompleteStatusMessage(
+		message,
+		fmt.Sprintf(
+			"Failed to unsubscribe because the consumer %s in consumer group %s does not exist",
+			p.consumerID, p.groupID)) ||
+		containsCompleteStatusMessage(
+			message,
+			fmt.Sprintf(
+				"Failed to drop pipe consumer %s in consumer group %s, the consumer does not exist",
+				p.consumerID, p.groupID)) ||
+		containsCompleteStatusMessage(
+			message,
+			fmt.Sprintf(
+				"取消订阅失败，消费者 %s 在消费者组 %s 中不存在", p.consumerID, p.groupID)) ||
+		containsCompleteStatusMessage(
+			message,
+			fmt.Sprintf(
+				"删除 pipe 消费者 %s 失败，消费者组为 %s，该消费者不存在", p.consumerID, p.groupID))
+}
+
+// containsCompleteStatusMessage requires the expected status message to end at
+// a status boundary. This rejects topic names that embed a consumer-removal
+// sentence inside a different failure message.
+func containsCompleteStatusMessage(message, expected string) bool {
+	return strings.Contains(message, expected+")") || strings.HasSuffix(message, expected)
 }
 
 func partitionSubscriptionContexts(contexts []payload.CommitContext, limit, fixed int) ([][]payload.CommitContext, error) {

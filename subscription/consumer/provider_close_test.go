@@ -32,6 +32,10 @@ const consumerRemovedOnUnsubscribeMessage = "Subscription: something unexpected 
 
 const consumerRemovedOnDropMessage = "Subscription: something unexpected happened when closing with request TPipeSubscribeReq(version:1, type:4): org.apache.iotdb.rpc.subscription.exception.SubscriptionException: Subscription: Failed to close consumer {consumer-id=fake-consumer, group-id=fake-group} in config node, status is TSStatus(code:2101, message:ProcedureId 27: Fail to DROP_CONSUMER because Failed to drop pipe consumer fake-consumer in consumer group fake-group, the consumer does not exist)."
 
+const consumerRemovedOnUnsubscribeMessageLocalized = "Subscription: something unexpected happened when closing with request TPipeSubscribeReq(version:1, type:4): org.apache.iotdb.rpc.subscription.exception.SubscriptionException: Subscription: Failed to unsubscribe topics [topic] for consumer {consumer-id=fake-consumer, group-id=fake-group} in config node, status is TSStatus(code:1908, message:ProcedureId 25: Fail to DROP_SUBSCRIPTION because 取消订阅失败，消费者 fake-consumer 在消费者组 fake-group 中不存在)."
+
+const consumerRemovedOnDropMessageLocalized = "Subscription: something unexpected happened when closing with request TPipeSubscribeReq(version:1, type:4): org.apache.iotdb.rpc.subscription.exception.SubscriptionException: Subscription: Failed to close consumer {consumer-id=fake-consumer, group-id=fake-group} in config node, status is TSStatus(code:2101, message:ProcedureId 27: Fail to DROP_CONSUMER because 删除 pipe 消费者 fake-consumer 失败，消费者组为 fake-group，该消费者不存在)."
+
 func TestPullConsumerCloseSucceedsWhenAnotherProviderAlreadyRemovedConsumer(t *testing.T) {
 	behaviors := []*fakeSubscriptionBehavior{
 		{dataNodeID: 1},
@@ -74,6 +78,37 @@ func TestPullConsumerCloseSucceedsWhenAnotherProviderAlreadyRemovedConsumer(t *t
 	}
 }
 
+func TestPullConsumerCloseSucceedsForLocalizedConsumerRemoval(t *testing.T) {
+	tests := []struct {
+		name    string
+		message string
+	}{
+		{name: "unsubscribe", message: consumerRemovedOnUnsubscribeMessageLocalized},
+		{name: "drop consumer", message: consumerRemovedOnDropMessageLocalized},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			behavior := &fakeSubscriptionBehavior{
+				closeStatusCode:   client.SubscriptionCloseError,
+				closeErrorMessage: test.message,
+			}
+			endpoint := startSubscriptionTestServer(t, behavior)
+			provider := openTestProvider(t, endpoint)
+			consumer := testPullConsumer(context.Background(), provider)
+
+			if err := consumer.Close(); err != nil {
+				t.Fatalf("Close() = %v; want nil after localized consumer removal response", err)
+			}
+			if calls := behavior.closeCalls.Load(); calls != 1 {
+				t.Fatalf("provider sent %d close requests, want 1", calls)
+			}
+			if !provider.connection.Closed() {
+				t.Fatal("connection remained open after Close")
+			}
+		})
+	}
+}
+
 func TestPullConsumerCloseStillReturnsRealFailures(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -85,6 +120,30 @@ func TestPullConsumerCloseStillReturnsRealFailures(t *testing.T) {
 			behavior: &fakeSubscriptionBehavior{
 				closeStatusCode:   client.SubscriptionCloseError,
 				closeErrorMessage: "Subscription: something unexpected happened when closing with request TPipeSubscribeReq(version:1, type:4): org.apache.iotdb.rpc.subscription.exception.SubscriptionException: Subscription: Failed to unsubscribe topics [topic] for consumer {consumer-id=fake-consumer, group-id=fake-group} in config node, status is TSStatus(code:1908, message:ProcedureId 26: Fail to DROP_SUBSCRIPTION because Failed to unsubscribe because the topic topic does not exist).",
+			},
+			expectedErr: client.SubscriptionCloseError,
+		},
+		{
+			name: "consumer removal for a different consumer",
+			behavior: &fakeSubscriptionBehavior{
+				closeStatusCode:   client.SubscriptionCloseError,
+				closeErrorMessage: "Subscription: something unexpected happened when closing with request TPipeSubscribeReq(version:1, type:4): org.apache.iotdb.rpc.subscription.exception.SubscriptionException: Subscription: Failed to unsubscribe topics [topic] for consumer {consumer-id=fake-consumer, group-id=fake-group} in config node, status is TSStatus(code:1908, message:ProcedureId 25: Fail to DROP_SUBSCRIPTION because Failed to unsubscribe because the consumer other-consumer in consumer group fake-group does not exist).",
+			},
+			expectedErr: client.SubscriptionCloseError,
+		},
+		{
+			name: "topic named like removed consumer",
+			behavior: &fakeSubscriptionBehavior{
+				closeStatusCode:   client.SubscriptionCloseError,
+				closeErrorMessage: "Subscription: something unexpected happened when closing with request TPipeSubscribeReq(version:1, type:4): org.apache.iotdb.rpc.subscription.exception.SubscriptionException: Subscription: Failed to unsubscribe topics [topic] for consumer {consumer-id=fake-consumer, group-id=fake-group} in config node, status is TSStatus(code:1908, message:ProcedureId 26: Fail to DROP_SUBSCRIPTION because Failed to unsubscribe because the topic x Failed to unsubscribe because the consumer fake-consumer in consumer group fake-group does not exist does not exist).",
+			},
+			expectedErr: client.SubscriptionCloseError,
+		},
+		{
+			name: "localized topic named like removed consumer",
+			behavior: &fakeSubscriptionBehavior{
+				closeStatusCode:   client.SubscriptionCloseError,
+				closeErrorMessage: "Subscription: something unexpected happened when closing with request TPipeSubscribeReq(version:1, type:4): org.apache.iotdb.rpc.subscription.exception.SubscriptionException: Subscription: Failed to unsubscribe topics [topic] for consumer {consumer-id=fake-consumer, group-id=fake-group} in config node, status is TSStatus(code:1908, message:ProcedureId 26: Fail to DROP_SUBSCRIPTION because 取消订阅失败，主题 x 不存在 取消订阅失败，消费者 fake-consumer 在消费者组 fake-group 中不存在 不存在).",
 			},
 			expectedErr: client.SubscriptionCloseError,
 		},
