@@ -49,6 +49,7 @@ type fakeSubscriptionBehavior struct {
 	closeHook                func()
 	sessionCloseStatusCode   int32
 	sessionCloseErrorMessage string
+	sessionCloseHook         func()
 }
 
 type subscriptionTestRPCService struct {
@@ -76,6 +77,9 @@ func (f *subscriptionTestRPCService) GetProperties(context.Context) (*rpc.Server
 }
 
 func (f *subscriptionTestRPCService) CloseSession(context.Context, *rpc.TSCloseSessionReq) (*common.TSStatus, error) {
+	if f.behavior.sessionCloseHook != nil {
+		f.behavior.sessionCloseHook()
+	}
 	code := f.behavior.sessionCloseStatusCode
 	if code == 0 {
 		code = client.SuccessStatus

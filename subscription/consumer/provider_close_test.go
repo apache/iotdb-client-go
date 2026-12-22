@@ -72,29 +72,48 @@ func TestPullConsumerCloseIgnoresProviderCloseFailures(t *testing.T) {
 
 func TestPullConsumerCloseClosesProvidersSequentially(t *testing.T) {
 	const providerCount = 3
-	entered := make(chan struct{}, providerCount)
-	release := make(chan struct{})
+	type closeEvent struct {
+		kind       string
+		dataNodeID int32
+	}
+	allowRequest := make([]chan struct{}, providerCount+1)
+	events := make(chan closeEvent, providerCount*2)
 	var active atomic.Int32
 	var maxActive atomic.Int32
-	closeHook := func() {
-		current := active.Add(1)
-		defer active.Add(-1)
-		for {
-			maximum := maxActive.Load()
-			if current <= maximum || maxActive.CompareAndSwap(maximum, current) {
-				break
+	for id := 1; id <= providerCount; id++ {
+		allowRequest[id] = make(chan struct{})
+	}
+	defer func() {
+		for id := 1; id <= providerCount; id++ {
+			select {
+			case <-allowRequest[id]:
+			default:
+				close(allowRequest[id])
 			}
 		}
-		entered <- struct{}{}
-		<-release
-	}
+	}()
 
 	providers := make([]*subscriptionProvider, 0, providerCount)
 	behaviors := make([]*fakeSubscriptionBehavior, 0, providerCount)
 	for index := 0; index < providerCount; index++ {
+		id := int32(index + 1)
 		behavior := &fakeSubscriptionBehavior{
-			dataNodeID: int32(index + 1),
-			closeHook:  closeHook,
+			dataNodeID: id,
+			closeHook: func() {
+				current := active.Add(1)
+				for {
+					maximum := maxActive.Load()
+					if current <= maximum || maxActive.CompareAndSwap(maximum, current) {
+						break
+					}
+				}
+				events <- closeEvent{kind: "request-close", dataNodeID: id}
+				<-allowRequest[id]
+			},
+			sessionCloseHook: func() {
+				active.Add(-1)
+				events <- closeEvent{kind: "session-close", dataNodeID: id}
+			},
 		}
 		endpoint := startSubscriptionTestServer(t, behavior)
 		behaviors = append(behaviors, behavior)
@@ -104,19 +123,22 @@ func TestPullConsumerCloseClosesProvidersSequentially(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() { done <- consumer.Close() }()
-	select {
-	case <-entered:
-	case <-time.After(2 * time.Second):
-		close(release)
-		t.Fatal("Close did not send a provider close request")
+	expectEvent := func(kind string, dataNodeID int32) {
+		t.Helper()
+		select {
+		case event := <-events:
+			if event.kind != kind || event.dataNodeID != dataNodeID {
+				t.Fatalf("provider close event = %s for DataNode %d, want %s for DataNode %d", event.kind, event.dataNodeID, kind, dataNodeID)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for %s for DataNode %d", kind, dataNodeID)
+		}
 	}
-	select {
-	case <-entered:
-		close(release)
-		t.Fatal("Close started closing multiple providers concurrently")
-	case <-time.After(250 * time.Millisecond):
+	for id := int32(1); id <= providerCount; id++ {
+		expectEvent("request-close", id)
+		close(allowRequest[id])
+		expectEvent("session-close", id)
 	}
-	close(release)
 	select {
 	case err := <-done:
 		if err != nil {
@@ -135,5 +157,44 @@ func TestPullConsumerCloseClosesProvidersSequentially(t *testing.T) {
 		if !providers[index].connection.Closed() {
 			t.Fatalf("provider %d connection remained open after Close", index+1)
 		}
+	}
+}
+
+func TestPullConsumerCloseGivesEachProviderItsOwnTimeout(t *testing.T) {
+	hang := make(chan struct{})
+	defer close(hang)
+	hangingBehavior := &fakeSubscriptionBehavior{
+		dataNodeID: 1,
+		closeHook: func() {
+			<-hang
+		},
+	}
+	healthyBehavior := &fakeSubscriptionBehavior{dataNodeID: 2}
+	hangingProvider := openTestProvider(t, startSubscriptionTestServer(t, hangingBehavior))
+	healthyProvider := openTestProvider(t, startSubscriptionTestServer(t, healthyBehavior))
+	consumer := testPullConsumer(context.Background(), healthyProvider, hangingProvider)
+	consumer.config.Consumer.Connection.ConnectTimeout = 200 * time.Millisecond
+
+	done := make(chan error, 1)
+	go func() { done <- consumer.Close() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Close() = %v; want nil when provider close failures are logged", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close did not finish after the first provider close timed out")
+	}
+	if calls := hangingBehavior.closeCalls.Load(); calls != 1 {
+		t.Fatalf("hanging provider sent %d close requests, want 1", calls)
+	}
+	if calls := healthyBehavior.closeCalls.Load(); calls != 1 {
+		t.Fatalf("healthy provider sent %d close requests, want 1 after the previous provider timed out", calls)
+	}
+	if !hangingProvider.connection.Closed() {
+		t.Fatal("hanging provider connection remained open after its close timed out")
+	}
+	if !healthyProvider.connection.Closed() {
+		t.Fatal("healthy provider connection remained open after Close")
 	}
 }
