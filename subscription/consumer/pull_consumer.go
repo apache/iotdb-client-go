@@ -31,6 +31,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 	"sync"
@@ -396,15 +397,11 @@ func (c *subscriptionPullConsumer) Close() error {
 	c.released = true
 	c.closing = false
 	c.mu.Unlock()
-	results := make(chan error, len(providers))
 	for _, provider := range providers {
-		go func(provider *subscriptionProvider) {
-			results <- provider.close(ctx, fenced != nil)
-		}(provider)
-	}
-	for range providers {
-		if err := <-results; err != nil {
-			failures = append(failures, err)
+		if err := provider.close(ctx, fenced != nil); err != nil {
+			// Match the Java SDK: close providers sequentially and warn on a
+			// per-provider failure without failing the whole Close operation.
+			log.Printf("subscription: failed to close provider %s: %v", provider.endpoint, err)
 		}
 	}
 	return errors.Join(failures...)

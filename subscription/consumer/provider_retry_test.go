@@ -46,6 +46,7 @@ type fakeSubscriptionBehavior struct {
 	closeCalls               atomic.Int32
 	closeStatusCode          int32
 	closeErrorMessage        string
+	closeHook                func()
 	sessionCloseStatusCode   int32
 	sessionCloseErrorMessage string
 }
@@ -111,6 +112,9 @@ func (f *subscriptionTestRPCService) PipeSubscribe(_ context.Context, request *r
 		return subscriptionResponse(client.SuccessStatus), nil
 	case protocol.RequestClose:
 		f.behavior.closeCalls.Add(1)
+		if f.behavior.closeHook != nil {
+			f.behavior.closeHook()
+		}
 		code := f.behavior.closeStatusCode
 		if code == 0 {
 			code = client.SuccessStatus

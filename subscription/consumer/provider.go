@@ -28,8 +28,6 @@ import (
 
 	"context"
 	"errors"
-	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -398,77 +396,7 @@ func (p *subscriptionProvider) close(ctx context.Context, preserveSubscriptions 
 		return errors.Join(ctx.Err(), p.connection.Abort())
 	}
 	_, requestErr := p.sendLocked(ctx, protocol.EncodeClose())
-	if p.isConsumerAlreadyRemovedError(requestErr) {
-		// The consumer is shared by every DataNode connection. A concurrent
-		// provider's close may already have removed it globally, in which case
-		// this server response still means the requested cleanup succeeded.
-		requestErr = nil
-	}
 	return errors.Join(requestErr, p.connection.Close(ctx))
-}
-
-// isConsumerAlreadyRemovedError reports whether a CLOSE response only says that
-// the consumer was already removed, which is the expected outcome when
-// multiple DataNode providers close the same consumer concurrently. Transport
-// failures and every other server error remain real failures.
-func (p *subscriptionProvider) isConsumerAlreadyRemovedError(err error) bool {
-	var statusErr *subscriptionStatusError
-	if !errors.As(err, &statusErr) {
-		return false
-	}
-	switch statusErr.Code {
-	case client.SubscriptionCloseError, client.SubscriptionUnsubscribeError, client.DropConsumerError:
-	default:
-		return false
-	}
-	message := statusErr.Message
-	return matchesConsumerRemovedStatusMessage(
-		message,
-		fmt.Sprintf(
-			"Failed to unsubscribe because the consumer %s in consumer group %s does not exist",
-			p.consumerID,
-			p.groupID),
-		fmt.Sprintf("取消订阅失败，消费者 %s 在消费者组 %s 中不存在", p.consumerID, p.groupID),
-		strconv.Itoa(int(client.SubscriptionUnsubscribeError)),
-		"DROP_SUBSCRIPTION") ||
-		matchesConsumerRemovedStatusMessage(
-			message,
-			fmt.Sprintf(
-				"Failed to drop pipe consumer %s in consumer group %s, the consumer does not exist",
-				p.consumerID,
-				p.groupID),
-			fmt.Sprintf(
-				"删除 pipe 消费者 %s 失败，消费者组为 %s，该消费者不存在", p.consumerID, p.groupID),
-			strconv.Itoa(int(client.DropConsumerError)),
-			"DROP_CONSUMER")
-}
-
-// matchesConsumerRemovedStatusMessage recognizes a complete consumer-removal
-// error for the current consumer, either returned directly or carried as the
-// final Procedure failure of a nested TSStatus. Anchoring the whole direct
-// message or the nested status at the end of the response prevents an
-// identifier in a different failure, such as a topic name, from synthesizing a
-// benign consumer-removal sentence.
-func matchesConsumerRemovedStatusMessage(
-	message, expectedEnglish, expectedChinese, statusCode, operation string) bool {
-	if message == expectedEnglish || message == expectedChinese {
-		return true
-	}
-	englishPrefix := "Fail to " + operation + " because "
-	chinesePrefix := operation + " 失败，原因："
-	quote := regexp.QuoteMeta
-	plain := regexp.MustCompile(
-		`^(?:(?:ProcedureId [0-9]+: )?` + quote(englishPrefix+expectedEnglish) +
-			`|(?:ProcedureId [0-9]+：)?` + quote(chinesePrefix+expectedChinese) + `)$`)
-	if plain.MatchString(message) {
-		return true
-	}
-	wrapped := regexp.MustCompile(
-		`(?:TSStatus\(code:` + statusCode + `, message:ProcedureId [0-9]+: ` +
-			quote(englishPrefix+expectedEnglish) +
-			`\)|TSStatus\(code:` + statusCode + `, message:ProcedureId [0-9]+：` +
-			quote(chinesePrefix+expectedChinese) + `\))[.。]?$`)
-	return wrapped.MatchString(message)
 }
 
 func partitionSubscriptionContexts(contexts []payload.CommitContext, limit, fixed int) ([][]payload.CommitContext, error) {
