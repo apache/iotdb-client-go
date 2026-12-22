@@ -31,6 +31,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 	"sync"
@@ -378,11 +379,13 @@ func (c *subscriptionPullConsumer) Close() error {
 	}
 	c.mu.Unlock()
 	c.workers.Wait()
-	ctx, cancel := context.WithTimeout(context.Background(), min(c.config.Consumer.Connection.ConnectTimeout, 5*time.Second))
-	defer cancel()
+	closeTimeout := min(c.config.Consumer.Connection.ConnectTimeout, 5*time.Second)
 	var failures []error
 	if opened && fenced == nil && *c.config.AutoCommit {
-		if err := c.commitUniqueContexts(ctx, c.pendingCommitContexts(true, time.Now()), false); err != nil {
+		commitCtx, cancelCommit := context.WithTimeout(context.Background(), closeTimeout)
+		err := c.commitUniqueContexts(commitCtx, c.pendingCommitContexts(true, time.Now()), false)
+		cancelCommit()
+		if err != nil {
 			failures = append(failures, err)
 		}
 	}
@@ -396,15 +399,16 @@ func (c *subscriptionPullConsumer) Close() error {
 	c.released = true
 	c.closing = false
 	c.mu.Unlock()
-	results := make(chan error, len(providers))
 	for _, provider := range providers {
-		go func(provider *subscriptionProvider) {
-			results <- provider.close(ctx, fenced != nil)
-		}(provider)
-	}
-	for range providers {
-		if err := <-results; err != nil {
-			failures = append(failures, err)
+		closeCtx, cancelClose := context.WithTimeout(context.Background(), closeTimeout)
+		err := provider.close(closeCtx, fenced != nil)
+		cancelClose()
+		if err != nil {
+			// Match the Java SDK: close providers sequentially and warn on a
+			// per-provider failure without failing the whole Close operation.
+			log.Printf(
+				"subscription: failed to close provider dataNodeID=%d consumerID=%q groupID=%q endpoint=%s: %v",
+				provider.dataNodeID, provider.consumerID, provider.groupID, provider.endpoint, err)
 		}
 	}
 	return errors.Join(failures...)
@@ -991,6 +995,7 @@ func (c *subscriptionPullConsumer) detachProvidersLocked() []*subscriptionProvid
 	for _, provider := range c.providers {
 		providers = append(providers, provider)
 	}
+	sort.Slice(providers, func(i, j int) bool { return providers[i].dataNodeID < providers[j].dataNodeID })
 	c.providers = make(map[int32]*subscriptionProvider)
 	return providers
 }

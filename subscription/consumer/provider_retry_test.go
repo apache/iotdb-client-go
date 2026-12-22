@@ -39,9 +39,17 @@ import (
 const fakeSubscriptionResponseVersion int8 = 1
 
 type fakeSubscriptionBehavior struct {
-	pollCalls      atomic.Int32
-	failPolls      int32
-	pollStatusCode int32
+	pollCalls                atomic.Int32
+	failPolls                int32
+	pollStatusCode           int32
+	dataNodeID               int32
+	closeCalls               atomic.Int32
+	closeStatusCode          int32
+	closeErrorMessage        string
+	closeHook                func()
+	sessionCloseStatusCode   int32
+	sessionCloseErrorMessage string
+	sessionCloseHook         func()
 }
 
 type subscriptionTestRPCService struct {
@@ -68,11 +76,27 @@ func (f *subscriptionTestRPCService) GetProperties(context.Context) (*rpc.Server
 	return rpc.NewServerProperties(), nil
 }
 
+func (f *subscriptionTestRPCService) CloseSession(context.Context, *rpc.TSCloseSessionReq) (*common.TSStatus, error) {
+	if f.behavior.sessionCloseHook != nil {
+		f.behavior.sessionCloseHook()
+	}
+	code := f.behavior.sessionCloseStatusCode
+	if code == 0 {
+		code = client.SuccessStatus
+	}
+	message := f.behavior.sessionCloseErrorMessage
+	return &common.TSStatus{Code: code, Message: &message}, nil
+}
+
 func (f *subscriptionTestRPCService) PipeSubscribe(_ context.Context, request *rpc.TPipeSubscribeReq) (*rpc.TPipeSubscribeResp, error) {
 	switch request.Type {
 	case protocol.RequestHandshake:
 		var body wire.Writer
-		body.WriteInt32(1)
+		dataNodeID := f.behavior.dataNodeID
+		if dataNodeID == 0 {
+			dataNodeID = 1
+		}
+		body.WriteInt32(dataNodeID)
 		body.WriteString("fake-consumer")
 		body.WriteString("fake-group")
 		value, err := body.Bytes()
@@ -91,7 +115,15 @@ func (f *subscriptionTestRPCService) PipeSubscribe(_ context.Context, request *r
 		}
 		return subscriptionResponse(client.SuccessStatus), nil
 	case protocol.RequestClose:
-		return subscriptionResponse(client.SuccessStatus), nil
+		f.behavior.closeCalls.Add(1)
+		if f.behavior.closeHook != nil {
+			f.behavior.closeHook()
+		}
+		code := f.behavior.closeStatusCode
+		if code == 0 {
+			code = client.SuccessStatus
+		}
+		return subscriptionResponseWithMessage(code, f.behavior.closeErrorMessage), nil
 	default:
 		return subscriptionResponse(client.SuccessStatus), nil
 	}
@@ -102,7 +134,10 @@ func successSubscriptionStatus() *common.TSStatus {
 }
 
 func subscriptionResponse(code int32) *rpc.TPipeSubscribeResp {
-	message := "fake subscription response"
+	return subscriptionResponseWithMessage(code, "fake subscription response")
+}
+
+func subscriptionResponseWithMessage(code int32, message string) *rpc.TPipeSubscribeResp {
 	return &rpc.TPipeSubscribeResp{
 		Status:  &common.TSStatus{Code: code, Message: &message},
 		Version: fakeSubscriptionResponseVersion,
@@ -165,17 +200,17 @@ func openTestProvider(t *testing.T, endpoint string) *subscriptionProvider {
 	return provider
 }
 
-func testPullConsumer(ctx context.Context, provider *subscriptionProvider) *subscriptionPullConsumer {
+func testPullConsumer(ctx context.Context, providers ...*subscriptionProvider) *subscriptionPullConsumer {
 	config := DefaultSubscriptionPullConsumerConfig()
-	return &subscriptionPullConsumer{
+	consumer := &subscriptionPullConsumer{
 		config:                       config,
 		flow:                         make(chan struct{}, 1),
 		progressOperations:           make(chan struct{}, 1),
 		syncGate:                     make(chan struct{}, 1),
 		recovery:                     make(chan struct{}, 1),
-		providers:                    map[int32]*subscriptionProvider{provider.dataNodeID: provider},
-		endpoints:                    map[int32]string{provider.dataNodeID: provider.endpoint},
-		knownClusterDataNodeIDs:      map[int32]struct{}{provider.dataNodeID: {}},
+		providers:                    make(map[int32]*subscriptionProvider),
+		endpoints:                    make(map[int32]string),
+		knownClusterDataNodeIDs:      make(map[int32]struct{}),
 		endpointsDiscovered:          true,
 		topics:                       map[string]map[string]string{"topic": {}},
 		heartbeatBusy:                make(map[*subscriptionProvider]bool),
@@ -190,6 +225,12 @@ func testPullConsumer(ctx context.Context, provider *subscriptionProvider) *subs
 		lifeCtx:                      ctx,
 		opened:                       true,
 	}
+	for _, provider := range providers {
+		consumer.providers[provider.dataNodeID] = provider
+		consumer.endpoints[provider.dataNodeID] = provider.endpoint
+		consumer.knownClusterDataNodeIDs[provider.dataNodeID] = struct{}{}
+	}
+	return consumer
 }
 
 func TestPollRetriesReplacedConnection(t *testing.T) {

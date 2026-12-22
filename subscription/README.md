@@ -482,6 +482,7 @@ Connection errors redact plaintext and encrypted passwords.
 - `AllConsumed()` does not imply that processor buffers are empty. Manual-commit callers should call `DrainBufferedMessages`, process and commit every returned message, and drain again until no messages remain.
 - `LastAutoCommitError()` exposes the latest automatic commit failure.
 - `Close()` stops new work and cancels active contexts.
+- `Close()` closes DataNode providers sequentially in DataNode ID order, each with its own timeout; a per-provider close failure is logged and does not fail `Close()`.
 - In manual-commit mode, `Close()` can return an error while processors still hold messages. Drain, process, and commit those messages before calling `Close()` again.
 - Push delivery continues after transient Poll and acknowledgment errors; `Errors()` reports only terminal failures. Redelivery follows the configured `AckStrategy`.
 - Push `Close()` does not wait for a still-running handler to return.
