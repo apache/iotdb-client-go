@@ -396,7 +396,34 @@ func (p *subscriptionProvider) close(ctx context.Context, preserveSubscriptions 
 		return errors.Join(ctx.Err(), p.connection.Abort())
 	}
 	_, requestErr := p.sendLocked(ctx, protocol.EncodeClose())
+	if isConsumerAlreadyRemovedError(requestErr) {
+		// The consumer is shared by every DataNode connection. A concurrent
+		// provider's close may already have removed it globally, in which case
+		// this server response still means the requested cleanup succeeded.
+		requestErr = nil
+	}
 	return errors.Join(requestErr, p.connection.Close(ctx))
+}
+
+// isConsumerAlreadyRemovedError reports whether a CLOSE response only says that
+// the consumer was already removed, which is the expected outcome when
+// multiple DataNode providers close the same consumer concurrently. Transport
+// failures and every other server error remain real failures.
+func isConsumerAlreadyRemovedError(err error) bool {
+	var statusErr *subscriptionStatusError
+	if !errors.As(err, &statusErr) {
+		return false
+	}
+	switch statusErr.Code {
+	case client.SubscriptionCloseError, client.SubscriptionUnsubscribeError, client.DropConsumerError:
+	default:
+		return false
+	}
+	message := statusErr.Message
+	return (strings.Contains(message, "Failed to unsubscribe because the consumer ") &&
+		strings.Contains(message, " does not exist")) ||
+		(strings.Contains(message, "Failed to drop pipe consumer ") &&
+			strings.Contains(message, ", the consumer does not exist"))
 }
 
 func partitionSubscriptionContexts(contexts []payload.CommitContext, limit, fixed int) ([][]payload.CommitContext, error) {
