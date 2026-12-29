@@ -147,6 +147,43 @@ func TestSubscriptionPollRejectsMalformedJavaFramesWithoutPartialResults(t *test
 	}
 }
 
+func TestSubscriptionPollDecodesSeekEpochExtension(t *testing.T) {
+	body := javaSubscriptionTabletFrame(t)
+	response, err := DecodePollResponse(body)
+	if err != nil {
+		t.Fatalf("decode legacy Java frame: %v", err)
+	}
+	if response.SeekEpoch != unknownSeekEpoch {
+		t.Fatalf("legacy frame seek epoch is %d, want unknown", response.SeekEpoch)
+	}
+
+	const seekEpoch int64 = 9
+	body = append(body, make([]byte, 4+8)...)
+	binary.BigEndian.PutUint32(body[len(body)-12:len(body)-8], uint32(seekEpochExtensionMagic))
+	binary.BigEndian.PutUint64(body[len(body)-8:], uint64(seekEpoch))
+	response, err = DecodePollResponse(body)
+	if err != nil {
+		t.Fatalf("decode Java frame with seek epoch: %v", err)
+	}
+	if response.SeekEpoch != seekEpoch {
+		t.Fatalf("decoded seek epoch is %d, want %d", response.SeekEpoch, seekEpoch)
+	}
+
+	for name, suffix := range map[string][]byte{
+		"unknown-extension": make([]byte, 12),
+		"truncated-extension": {
+			0x53, 0x45, 0x45, 0x4b, 0, 0, 0, 0, 0, 0, 0,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := DecodePollResponse(append(javaSubscriptionTabletFrame(t), suffix...))
+			if err == nil {
+				t.Fatal("accepted an unsupported or truncated poll extension")
+			}
+		})
+	}
+}
+
 func TestSubscriptionPollAcceptsLegacyProjectionTails(t *testing.T) {
 	for _, length := range []int{163, 164} { // Context only, or context and global flag.
 		t.Run(fmt.Sprintf("frame-length-%d", length), func(t *testing.T) {

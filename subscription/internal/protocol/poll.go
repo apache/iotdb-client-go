@@ -42,6 +42,11 @@ const (
 	ResponseWatermark   int16 = 7
 )
 
+const (
+	seekEpochExtensionMagic int32 = 0x5345454B
+	unknownSeekEpoch        int64 = -1
+)
+
 // PollBatch associates one decoded Tablet with its source database.
 type PollBatch struct {
 	Database string
@@ -74,6 +79,7 @@ type PollResponse struct {
 	DataNodeID          int32
 	ErrorMessage        string
 	Critical            bool
+	SeekEpoch           int64
 }
 
 // DecodePollResponses parses every nonempty body entry. No partially
@@ -108,7 +114,11 @@ func DecodePollResponses(bodies [][]byte) ([]PollResponse, error) {
 // DecodePollResponse reads one complete event without changing consumer state.
 func DecodePollResponse(body []byte) (PollResponse, error) {
 	reader := internalwire.NewReader(body)
-	response := PollResponse{Type: reader.ReadInt16(), TimeSelected: true}
+	response := PollResponse{
+		Type:         reader.ReadInt16(),
+		TimeSelected: true,
+		SeekEpoch:    unknownSeekEpoch,
+	}
 	if reader.Err() != nil {
 		return PollResponse{}, reader.Err()
 	}
@@ -150,6 +160,16 @@ func DecodePollResponse(body []byte) (PollResponse, error) {
 	}
 	if reader.Remaining() > 0 {
 		response.TimeSelectedByTable = readSubscriptionTimeSelection(reader)
+	}
+	if reader.Err() != nil {
+		return PollResponse{}, reader.Err()
+	}
+	if reader.Remaining() >= 4+8 {
+		extension := reader.RemainingBytes()
+		if int32(binary.BigEndian.Uint32(extension[:4])) == seekEpochExtensionMagic {
+			reader.ReadInt32()
+			response.SeekEpoch = reader.ReadInt64()
+		}
 	}
 	if reader.Err() != nil {
 		return PollResponse{}, reader.Err()
